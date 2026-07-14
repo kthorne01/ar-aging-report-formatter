@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>AR Aging Report Formatter</title>
+<style>
+  body { font-family: Segoe UI, Arial, sans-serif; margin: 24px; background: #f7f8fa; color: #222; }
+  h1 { font-size: 20px; margin-bottom: 4px; }
+  p.sub { color: #555; margin-top: 0; }
+  .panel { background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: 16px; margin-bottom: 16px; }
+  textarea { width: 100%; height: 160px; box-sizing: border-box; font-family: Consolas, monospace; font-size: 12px; }
+  input[type=file] { margin-bottom: 8px; }
+  button { background: #1a73e8; color: #fff; border: none; border-radius: 6px; padding: 10px 18px; font-size: 14px; cursor: pointer; margin-right: 8px; }
+  button:hover { background: #1558b0; }
+  button.secondary { background: #e8eaed; color: #222; }
+  button.secondary:hover { background: #d2d5d9; }
+  #status { margin: 8px 0; font-size: 13px; color: #444; }
+  table { border-collapse: collapse; width: 100%; font-size: 12px; }
+  th, td { border: 1px solid #ddd; padding: 4px 8px; text-align: left; white-space: nowrap; }
+  th { background: #4c7ce8; color: #fff; position: sticky; top: 0; }
+  tr:nth-child(even) { background: #fafafa; }
+  #tableWrap { max-height: 480px; overflow: auto; border: 1px solid #ddd; border-radius: 6px; }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+
+<h1>Insurance Aging Report &rarr; Google Sheet Formatter</h1>
+<p class="sub">Load the txt file exported from Dentrix or Open Dental (auto-detected), then copy the formatted result straight into your Google Sheet.</p>
+
+<div class="panel">
+  <label style="display:block; font-weight:600; font-size:13px; margin-bottom:4px;">Report (.txt)</label>
+  <input type="file" id="fileInput" accept=".txt">
+  <div>or paste the raw report text below:</div>
+  <textarea id="rawInput" placeholder="Paste the full contents of the AR txt file here..."></textarea>
+
+  <label style="display:block; font-weight:600; font-size:13px; margin:14px 0 4px;">Older report (.txt) &mdash; optional, to find newly-aged claims</label>
+  <input type="file" id="oldFile" accept=".txt">
+  <div class="checkboxRow" style="margin-top:6px; font-size:13px;">
+    <label><input type="checkbox" id="onlyNewChk" disabled> Only show claims that are new since the older report</label>
+  </div>
+
+  <div style="margin-top:14px;">
+    <button id="processBtn">Format Report</button>
+    <button id="clearBtn" class="secondary">Clear</button>
+  </div>
+  <div id="status"></div>
+</div>
+
+<div class="panel hidden" id="resultPanel">
+  <button id="copyBtn">Copy to Clipboard</button>
+  <button id="copyHeaderBtn" class="secondary">Copy with Header Row</button>
+  <div id="tableWrap"></div>
+</div>
+
+<script>
+const DENTRIX_COLUMNS = ["Carrier","Phone","Type","SubID","SubName","PatName","PatDOB","DateServic","Amount"];
+const OPENDENTAL_COLUMNS = ["Carrier","Phone","Type","SubID","SubName","SubDOB","PatName","PatDOB","DateService","TrackStat","DateStat","Amount"];
+
+// Positions in each tab-separated data row of the Dentrix export.
+// (The header row has an extra blank column that data rows don't have,
+// so columns are matched by fixed position, not by header name.)
+const DENTRIX_FIELD = {
+  carrier: 0,
+  phone: 1,
+  type: 4,
+  service: 6,
+  patient: 7,
+  subscriber: 8,
+  idNum: 10,
+  dob: 11
+};
+
+function detectFormat(text) {
+  const firstLine = (text.split(/\r?\n/).find(l => l.trim()) || '');
+  if (/^DENTAL INSURANCE AGING REPORT/i.test(firstLine)) return 'dentrix';
+  if (/^Carrier\t.*PatDOB.*Amount/i.test(firstLine)) return 'opendental';
+  return null;
+}
+
+function parseDentrixReport(text) {
+  const lines = text.split(/\r?\n/);
+  const rows = [];
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    if (/^DENTAL INSURANCE AGING REPORT/i.test(line)) continue;
+    if (/^Date:/i.test(line)) continue;
+    if (/^INSURANCE COMPANY/i.test(line)) continue; // header row (possibly repeated per page)
+
+    const f = line.split('\t');
+    if (f.length < 15) continue; // not a data row
+
+    const total = f[f.length - 1].trim();
+    if (!/^-?\d+(\.\d+)?$/.test(total)) continue; // guard against stray footer/summary lines
+
+    rows.push({
+      Carrier: (f[DENTRIX_FIELD.carrier] || '').trim().replace(/^[^A-Za-z0-9]+/, '').trim(),
+      Phone: (f[DENTRIX_FIELD.phone] || '').trim(),
+      Type: (f[DENTRIX_FIELD.type] || '').trim(),
+      SubID: (f[DENTRIX_FIELD.idNum] || '').trim(),
+      SubName: (f[DENTRIX_FIELD.subscriber] || '').trim(),
+      PatName: (f[DENTRIX_FIELD.patient] || '').trim(),
+      PatDOB: (f[DENTRIX_FIELD.dob] || '').trim(),
+      DateServic: (f[DENTRIX_FIELD.service] || '').trim(),
+      Amount: total
+    });
+  }
+
+  rows.sort((a, b) => a.Carrier.toLowerCase().localeCompare(b.Carrier.toLowerCase()));
+
+  return rows;
+}
+
+function parseOpenDentalReport(text) {
+  const lines = text.split(/\r?\n/);
+  const rows = [];
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    if (/^Carrier\tPhone\tType/i.test(line)) continue; // header row(s)
+
+    const f = line.split('\t');
+    if (f.length < 11) continue; // not a data row
+
+    const amount = (f[11] || '').trim();
+    if (!/^-?\d+(\.\d+)?$/.test(amount)) continue; // guard against stray footer/summary lines
+
+    rows.push({
+      Carrier: (f[0] || '').trim().replace(/^[^A-Za-z0-9]+/, '').trim(),
+      Phone: (f[1] || '').trim(),
+      Type: (f[2] || '').trim(),
+      SubID: (f[3] || '').trim(),
+      SubName: (f[4] || '').trim(),
+      SubDOB: (f[5] || '').trim(),
+      PatName: (f[6] || '').trim(),
+      PatDOB: (f[7] || '').trim(),
+      DateService: (f[8] || '').trim(),
+      TrackStat: (f[9] || '').trim(),
+      DateStat: (f[10] || '').trim(),
+      Amount: amount
+    });
+  }
+
+  rows.sort((a, b) => a.Carrier.toLowerCase().localeCompare(b.Carrier.toLowerCase()));
+
+  return rows;
+}
+
+function parseAnyReport(text) {
+  const format = detectFormat(text);
+  if (format === 'opendental') {
+    return { rows: parseOpenDentalReport(text), columns: OPENDENTAL_COLUMNS, format };
+  }
+  // Unknown headers fall back to the Dentrix parser (previous default behavior).
+  return { rows: parseDentrixReport(text), columns: DENTRIX_COLUMNS, format: format || 'dentrix' };
+}
+
+function renderTable(rows, columns) {
+  const wrap = document.getElementById('tableWrap');
+  if (rows.length === 0) {
+    wrap.innerHTML = '<p style="padding:12px;">No data rows found. Check that the pasted/loaded text matches the Dentrix or Open Dental export format.</p>';
+    return;
+  }
+  let html = '<table><thead><tr>' + columns.map(c => `<th>${c}</th>`).join('') + '</tr></thead><tbody>';
+  for (const r of rows) {
+    html += '<tr>' + columns.map(c => `<td>${escapeHtml(r[c])}</td>`).join('') + '</tr>';
+  }
+  html += '</tbody></table>';
+  wrap.innerHTML = html;
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+}
+
+function rowKey(r) {
+  const svc = r.DateServic || r.DateService || '';
+  return [r.PatName, r.SubID, svc, r.Amount]
+    .map(v => String(v || '').toLowerCase().replace(/\s+/g, ' ').trim())
+    .join('|');
+}
+
+function toTSV(rows, includeHeader, columns) {
+  const lines = [];
+  if (includeHeader) lines.push(columns.join('\t'));
+  for (const r of rows) lines.push(columns.map(c => r[c] || '').join('\t'));
+  return lines.join('\n');
+}
+
+let currentRows = [];
+let currentColumns = DENTRIX_COLUMNS;
+
+document.getElementById('fileInput').addEventListener('change', (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    document.getElementById('rawInput').value = reader.result;
+  };
+  reader.readAsText(file);
+});
+
+document.getElementById('oldFile').addEventListener('change', (e) => {
+  const chk = document.getElementById('onlyNewChk');
+  const hasOldFile = !!e.target.files[0];
+  chk.disabled = !hasOldFile;
+  chk.checked = hasOldFile;
+});
+
+const FORMAT_LABELS = { dentrix: 'Dentrix', opendental: 'Open Dental' };
+
+document.getElementById('processBtn').addEventListener('click', async () => {
+  const statusEl = document.getElementById('status');
+  const newFile = document.getElementById('fileInput').files[0];
+  const oldFile = document.getElementById('oldFile').files[0];
+  const onlyNew = document.getElementById('onlyNewChk').checked;
+
+  const newText = newFile ? await newFile.text() : document.getElementById('rawInput').value;
+  const { rows: newRows, columns: newColumns, format: newFormat } = parseAnyReport(newText);
+  currentColumns = newColumns;
+  const formatLabel = FORMAT_LABELS[newFormat] || newFormat;
+
+  if (oldFile && onlyNew) {
+    const oldText = await oldFile.text();
+    const { rows: oldRows, format: oldFormat } = parseAnyReport(oldText);
+    if (oldFormat !== newFormat) {
+      currentRows = newRows;
+      statusEl.textContent = `Older report looks like ${FORMAT_LABELS[oldFormat] || oldFormat} but newer report looks like ${formatLabel} — can't compare mismatched formats. Showing the newer report only (${newRows.length} row(s)).`;
+    } else {
+      const oldKeys = new Set(oldRows.map(rowKey));
+      currentRows = newRows.filter(r => !oldKeys.has(rowKey(r)));
+      statusEl.textContent = `Detected ${formatLabel} format. Found ${currentRows.length} new claim(s) in the newer report (${newRows.length} total) that weren't in the older report (${oldRows.length} total).`;
+    }
+  } else {
+    currentRows = newRows;
+    statusEl.textContent = `Detected ${formatLabel} format. Processed ${currentRows.length} row(s).`;
+  }
+
+  document.getElementById('resultPanel').classList.remove('hidden');
+  renderTable(currentRows, currentColumns);
+});
+
+document.getElementById('clearBtn').addEventListener('click', () => {
+  document.getElementById('rawInput').value = '';
+  document.getElementById('fileInput').value = '';
+  document.getElementById('oldFile').value = '';
+  document.getElementById('onlyNewChk').checked = false;
+  document.getElementById('onlyNewChk').disabled = true;
+  document.getElementById('status').textContent = '';
+  document.getElementById('resultPanel').classList.add('hidden');
+  currentRows = [];
+  currentColumns = DENTRIX_COLUMNS;
+});
+
+document.getElementById('copyBtn').addEventListener('click', () => {
+  navigator.clipboard.writeText(toTSV(currentRows, false, currentColumns)).then(() => {
+    document.getElementById('status').textContent = `Copied ${currentRows.length} row(s) to clipboard (no header). Paste directly under your existing header row in Google Sheets.`;
+  });
+});
+
+document.getElementById('copyHeaderBtn').addEventListener('click', () => {
+  navigator.clipboard.writeText(toTSV(currentRows, true, currentColumns)).then(() => {
+    document.getElementById('status').textContent = `Copied ${currentRows.length} row(s) + header row to clipboard.`;
+  });
+});
+</script>
+
+</body>
+</html>
